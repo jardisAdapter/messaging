@@ -1,5 +1,6 @@
--- Database transport schema for jardisadapter/messaging
+-- Database transport schema for jardisadapter/messaging — MySQL / MariaDB
 -- Create this table in your application database to use the database transport.
+-- PostgreSQL variant: domain_events.postgres.sql (same columns and indexes).
 
 CREATE TABLE IF NOT EXISTS domain_events (
     id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,

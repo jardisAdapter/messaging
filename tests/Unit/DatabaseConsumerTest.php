@@ -7,7 +7,9 @@ namespace JardisAdapter\Messaging\Tests\Unit;
 use JardisAdapter\Messaging\Config\DatabaseTransportOptions;
 use JardisAdapter\Messaging\Connection\ExternalDatabaseConnection;
 use JardisAdapter\Messaging\Consumer\DatabaseConsumer;
+use JardisSupport\Contract\Messaging\Exception\ConsumerException;
 use PDO;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 class DatabaseConsumerTest extends TestCase
@@ -95,7 +97,10 @@ class DatabaseConsumerTest extends TestCase
         $options = new DatabaseTransportOptions(pollingIntervalMs: 0, maxAttempts: 3);
         $consumer = new DatabaseConsumer($this->connection, $options);
 
-        $consumer->consume('OrderCreated', function (): bool {
+        // Behaviour change: a failing handler no longer stops the loop itself, so the
+        // test stops it explicitly to observe the state after exactly one attempt.
+        $consumer->consume('OrderCreated', function () use ($consumer): bool {
+            $consumer->stop();
             return false;
         });
 
@@ -113,14 +118,12 @@ class DatabaseConsumerTest extends TestCase
         $options = new DatabaseTransportOptions(pollingIntervalMs: 0, maxAttempts: 2);
         $consumer = new DatabaseConsumer($this->connection, $options);
 
-        try {
-            $consumer->consume('OrderCreated', function (): bool {
-                throw new \RuntimeException('Processing failed');
-            });
-            $this->fail('Expected RuntimeException to be thrown');
-        } catch (\RuntimeException $e) {
-            $this->assertSame('Processing failed', $e->getMessage());
-        }
+        // Behaviour change: the handler exception is recorded, not re-thrown, and the
+        // loop keeps running — the test stops it explicitly after the first attempt.
+        $consumer->consume('OrderCreated', function () use ($consumer): bool {
+            $consumer->stop();
+            throw new \RuntimeException('Processing failed');
+        });
 
         $stmt = $this->pdo->query('SELECT attempts, last_error FROM domain_events WHERE id = 1');
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
@@ -355,7 +358,9 @@ class DatabaseConsumerTest extends TestCase
         $options = new DatabaseTransportOptions(pollingIntervalMs: 0, maxAttempts: 3);
         $consumer = new DatabaseConsumer($this->connection, $options);
 
-        $consumer->consume('InvoiceCreated', function (): bool {
+        // Behaviour change: a failing handler no longer stops the loop itself.
+        $consumer->consume('InvoiceCreated', function () use ($consumer): bool {
+            $consumer->stop();
             return false;
         }, ['group' => 'email-service']);
 
@@ -458,14 +463,11 @@ class DatabaseConsumerTest extends TestCase
         $options = new DatabaseTransportOptions(pollingIntervalMs: 0, maxAttempts: 2);
         $consumer = new DatabaseConsumer($this->connection, $options);
 
-        try {
-            $consumer->consume('InvoiceCreated', function (): bool {
-                throw new \RuntimeException('Service unavailable');
-            }, ['group' => 'email-service']);
-            $this->fail('Expected RuntimeException to be thrown');
-        } catch (\RuntimeException $e) {
-            $this->assertSame('Service unavailable', $e->getMessage());
-        }
+        // Behaviour change: the handler exception is recorded, not re-thrown.
+        $consumer->consume('InvoiceCreated', function () use ($consumer): bool {
+            $consumer->stop();
+            throw new \RuntimeException('Service unavailable');
+        }, ['group' => 'email-service']);
 
         $stmt = $this->pdo->query(
             'SELECT attempts, last_error FROM domain_event_subscriptions WHERE consumer_group = \'email-service\''
@@ -534,22 +536,22 @@ class DatabaseConsumerTest extends TestCase
     }
 
     // -------------------------------------------------------------------------
-    // Inner-catch: incrementAttemptsForGroup fails → original exception re-thrown
+    // Recording the failed attempt fails (DB broken) → loop ends with ConsumerException
     // -------------------------------------------------------------------------
 
-    public function testConsumeWithGroupIncrementAttemptsFailureStillRethrowsOriginalException(): void
+    public function testConsumeWithGroupIncrementAttemptsFailureEndsLoopWithConsumerException(): void
     {
         $this->insertEvent('InvoiceCreated', '{"id": 1}');
 
         $options = new DatabaseTransportOptions(pollingIntervalMs: 0, maxAttempts: 2);
         $consumer = new DatabaseConsumer($this->connection, $options);
 
-        // Drop the subscription table inside the callback — after the event is fetched
-        // but before incrementAttemptsForGroup() is called in the catch-block.
-        // The inner catch(\Throwable) silences the PDOException from the broken table,
-        // and the original RuntimeException must still propagate.
-        $this->expectException(\RuntimeException::class);
-        $this->expectExceptionMessage('callback error');
+        // Behaviour change: formerly the original handler exception was re-thrown.
+        // Now a handler failure never ends the loop — only a failure to RECORD it
+        // does (otherwise the event would be retried without being counted). The
+        // ConsumerException names both the database error and the handler error.
+        $this->expectException(ConsumerException::class);
+        $this->expectExceptionMessageMatches('/Failed to record failed attempt for event 1: .*handler error: callback error/');
 
         $consumer->consume('InvoiceCreated', function (): bool {
             $this->pdo->exec('DROP TABLE domain_event_subscriptions');
@@ -557,11 +559,7 @@ class DatabaseConsumerTest extends TestCase
         }, ['group' => 'email-service']);
     }
 
-    // -------------------------------------------------------------------------
-    // Inner-catch: incrementAttempts (Point-to-Point) fails → original exception re-thrown
-    // -------------------------------------------------------------------------
-
-    public function testConsumeIncrementAttemptsFailureStillRethrowsOriginalException(): void
+    public function testConsumeIncrementAttemptsFailureEndsLoopWithConsumerException(): void
     {
         $this->insertEvent('OrderCreated', '{"id": 1}');
 
@@ -570,9 +568,12 @@ class DatabaseConsumerTest extends TestCase
 
         // Rename / break the events table after the event is fetched so that
         // the UPDATE in incrementAttempts() fails, triggering the inner catch.
+        // Behaviour change: see the group variant above.
         $called = false;
-        $this->expectException(\RuntimeException::class);
-        $this->expectExceptionMessage('point-to-point callback error');
+        $this->expectException(ConsumerException::class);
+        $this->expectExceptionMessageMatches(
+            '/Failed to record failed attempt for event 1: .*handler error: point-to-point callback error/'
+        );
 
         $consumer->consume('OrderCreated', function () use (&$called): bool {
             if (!$called) {
@@ -582,6 +583,140 @@ class DatabaseConsumerTest extends TestCase
             }
             throw new \RuntimeException('point-to-point callback error');
         });
+    }
+
+    // -------------------------------------------------------------------------
+    // Failure semantics: a handler failure concerns only its own row
+    // -------------------------------------------------------------------------
+
+    /**
+     * @return array<string, array{0: string|null, 1: bool}>
+     */
+    public static function failureModes(): array
+    {
+        return [
+            'point-to-point, handler returns false' => [null, false],
+            'point-to-point, handler throws' => [null, true],
+            'fan-out group, handler returns false' => ['email-service', false],
+            'fan-out group, handler throws' => ['email-service', true],
+        ];
+    }
+
+    #[DataProvider('failureModes')]
+    public function testHandlerFailureDoesNotStopLoopAndNextRowIsProcessed(?string $group, bool $throw): void
+    {
+        $this->insertEvent('OrderCreated', '{"id": 1}');
+        $this->insertEvent('OrderCreated', '{"id": 2}');
+
+        $options = new DatabaseTransportOptions(pollingIntervalMs: 0, maxAttempts: 3);
+        $consumer = new DatabaseConsumer($this->connection, $options);
+
+        $received = [];
+        $consumer->consume('OrderCreated', function (string $message, array $metadata) use (&$received, $consumer, $throw): bool {
+            $received[] = $metadata['id'];
+            if (count($received) > 10) {
+                $consumer->stop(); // safety net against a regression into an endless loop
+            }
+            if ($metadata['id'] === 1) {
+                if ($throw) {
+                    throw new \RuntimeException('row 1 broken');
+                }
+                return false;
+            }
+            $consumer->stop();
+            return true;
+        }, $group !== null ? ['group' => $group] : []);
+
+        // Row 2 was reached in the same consume() run: the failure of row 1 neither
+        // called stop() nor escaped as an exception.
+        $this->assertSame([1, 2], $received);
+
+        $row1 = $this->stateOf(1, $group);
+        $this->assertSame(1, (int) $row1['attempts']);
+        $this->assertSame($throw ? 'row 1 broken' : 'Handler returned false', $row1['last_error']);
+        $this->assertNull($row1['processed_at']);
+
+        $row2 = $this->stateOf(2, $group);
+        $this->assertNotNull($row2['processed_at']);
+    }
+
+    /**
+     * @return array<string, array{0: string|null}>
+     */
+    public static function consumeModes(): array
+    {
+        return [
+            'point-to-point' => [null],
+            'fan-out group' => ['email-service'],
+        ];
+    }
+
+    #[DataProvider('consumeModes')]
+    public function testFailingRowIsNoLongerFetchedAfterMaxAttempts(?string $group): void
+    {
+        $this->insertEvent('OrderCreated', '{"id": 1}');
+        $this->insertEvent('OrderCreated', '{"id": 2}');
+
+        $options = new DatabaseTransportOptions(pollingIntervalMs: 0, maxAttempts: 3);
+        $consumer = new DatabaseConsumer($this->connection, $options);
+
+        $received = [];
+        $row1Attempts = 0;
+        $consumer->consume('OrderCreated', function (string $message, array $metadata) use (&$received, &$row1Attempts, $consumer): bool {
+            $received[] = $metadata['id'];
+            if (count($received) > 20) {
+                $consumer->stop(); // safety net against a regression into an endless loop
+            }
+            if ($metadata['id'] === 1) {
+                $row1Attempts++;
+                if ($row1Attempts === 3) {
+                    // Last allowed attempt: add a sentinel row. The next poll must return
+                    // only the sentinel — row 1 is exhausted, row 2 is processed.
+                    $this->insertEvent('OrderCreated', '{"sentinel": true}');
+                }
+                if ($row1Attempts % 2 === 0) {
+                    throw new \RuntimeException("row 1 broken, attempt {$row1Attempts}");
+                }
+                return false;
+            }
+            if ($metadata['id'] === 3) {
+                $consumer->stop();
+            }
+            return true;
+        }, $group !== null ? ['group' => $group] : []);
+
+        // Poll 1: [1 fails, 2 ok] · poll 2: [1 fails] · poll 3: [1 fails] · poll 4: [sentinel]
+        $this->assertSame([1, 2, 1, 1, 3], $received);
+
+        $row1 = $this->stateOf(1, $group);
+        $this->assertSame(3, (int) $row1['attempts']);
+        $this->assertSame('Handler returned false', $row1['last_error']);
+        $this->assertNull($row1['processed_at']);
+    }
+
+    /**
+     * Processing state of an event: domain_events row (Point-to-Point) or the
+     * subscription row of the group (Fan-Out).
+     *
+     * @return array{attempts: int|string, last_error: string|null, processed_at: string|null}
+     */
+    private function stateOf(int $eventId, ?string $group): array
+    {
+        if ($group === null) {
+            $stmt = $this->pdo->prepare('SELECT attempts, last_error, processed_at FROM domain_events WHERE id = ?');
+            $stmt->execute([$eventId]);
+        } else {
+            $stmt = $this->pdo->prepare(
+                'SELECT attempts, last_error, processed_at FROM domain_event_subscriptions '
+                . 'WHERE event_id = ? AND consumer_group = ?'
+            );
+            $stmt->execute([$eventId, $group]);
+        }
+
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        $this->assertIsArray($row, "No state row for event {$eventId}");
+
+        return $row;
     }
 
     private function insertEvent(string $topic, string $payload, int $attempts = 0): void

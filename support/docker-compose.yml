@@ -25,6 +25,10 @@ services:
       - RABBITMQ_USER=${RABBITMQ_USER:-guest}
       - RABBITMQ_PASSWORD=${RABBITMQ_PASSWORD:-guest}
       - KAFKA_BROKERS=${KAFKA_BROKERS:-kafka:9092}
+      - POSTGRES_HOST=${POSTGRES_HOST:-postgres}
+      - POSTGRES_DB=${POSTGRES_DB:-messaging}
+      - POSTGRES_USER=${POSTGRES_USER:-messaging}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-messaging}
     volumes:
       - ../:/app
     ports:
@@ -84,6 +88,22 @@ services:
       timeout: 10s
       retries: 5
       start_period: 30s
+
+  postgres:
+    image: postgres:${POSTGRES_VERSION:-16-alpine}
+    networks:
+      - messaging-network
+    ports:
+      - "${POSTGRES_PORT:-5442}:5432"
+    environment:
+      - POSTGRES_DB=${POSTGRES_DB:-messaging}
+      - POSTGRES_USER=${POSTGRES_USER:-messaging}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-messaging}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
 
 networks:
   messaging-network:
