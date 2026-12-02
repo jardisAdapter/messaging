@@ -1,6 +1,6 @@
 <---stack-------->: ## -----------------------------------------------------------------------
 start: ## Start all services and wait until ready
-	$(DOCKER_COMPOSE) up -d --wait redis rabbitmq kafka
+	$(DOCKER_COMPOSE) up -d --wait redis rabbitmq kafka postgres
 	@echo "✓ All services are ready!"
 .PHONY: start
 

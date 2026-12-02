@@ -24,6 +24,10 @@ use PDOException;
  * - **Fan-Out**: Consumer group specified via options — each group tracks its own
  *   processing status in a subscription table. Multiple groups process the same event.
  *
+ * Failure handling (both modes): a handler returning `false` or throwing counts as a
+ * failed attempt for that event only — `attempts` + 1, `last_error` recorded, the loop
+ * continues with the next event. Events with `attempts >= maxAttempts` are no longer fetched.
+ *
  * Usage:
  * ```php
  * // Point-to-Point (one consumer)
@@ -294,14 +298,25 @@ class DatabaseConsumer implements ConsumerInterface
     /**
      * Process a single event through the callback
      *
+     * A handler failure (`false` or a thrown exception) concerns only this event:
+     * the attempt counter is incremented, `last_error` is recorded and the loop
+     * continues with the next event. The event is retried on a later poll until
+     * `attempts` reaches `maxAttempts`, after which it is no longer fetched.
+     *
+     * Database errors while marking an event as processed propagate as
+     * `PDOException` and end the loop (wrapped into `ConsumerException` by consume()).
+     *
      * @param array<string, mixed> $event
      * @param callable $callback
      * @param string|null $group Consumer group (null = Point-to-Point)
+     * @throws ConsumerException If the failed attempt cannot be recorded
      */
     private function processEvent(array $event, callable $callback, ?string $group): void
     {
+        $eventId = (int) $event['id'];
+
         $metadata = [
-            'id' => (int) $event['id'],
+            'id' => $eventId,
             'topic' => $event['topic'],
             'created_at' => $event['created_at'],
             'attempts' => (int) $event['attempts'],
@@ -314,27 +329,43 @@ class DatabaseConsumer implements ConsumerInterface
 
         try {
             $result = $callback($event['payload'], $metadata);
-
-            if ($result) {
-                $group !== null
-                    ? $this->markProcessedForGroup((int) $event['id'], $group)
-                    : $this->markProcessed((int) $event['id']);
-            } else {
-                $group !== null
-                    ? $this->incrementAttemptsForGroup((int) $event['id'], $group, 'Handler returned false')
-                    : $this->incrementAttempts((int) $event['id'], 'Handler returned false');
-                $this->stop();
-            }
         } catch (\Throwable $e) {
-            // State-cleanup: increment attempts before re-throwing
-            try {
-                $group !== null
-                    ? $this->incrementAttemptsForGroup((int) $event['id'], $group, $e->getMessage())
-                    : $this->incrementAttempts((int) $event['id'], $e->getMessage());
-            } catch (\Throwable) {
-                // Increment failed — original exception takes priority
-            }
-            throw $e;
+            $this->recordFailedAttempt($eventId, $group, $e->getMessage());
+            return;
+        }
+
+        if (!$result) {
+            $this->recordFailedAttempt($eventId, $group, 'Handler returned false');
+            return;
+        }
+
+        $group !== null
+            ? $this->markProcessedForGroup($eventId, $group)
+            : $this->markProcessed($eventId);
+    }
+
+    /**
+     * Record a failed handler attempt (attempts + 1, last_error)
+     *
+     * If the attempt cannot be recorded, continuing would hand the same event to
+     * the handler again without counting it — the maxAttempts bound would no longer
+     * hold. The loop therefore ends with a ConsumerException that names both the
+     * database error and the handler error.
+     *
+     * @throws ConsumerException
+     */
+    private function recordFailedAttempt(int $eventId, ?string $group, string $error): void
+    {
+        try {
+            $group !== null
+                ? $this->incrementAttemptsForGroup($eventId, $group, $error)
+                : $this->incrementAttempts($eventId, $error);
+        } catch (PDOException $e) {
+            throw new ConsumerException(
+                "Failed to record failed attempt for event {$eventId}: {$e->getMessage()} "
+                . "(handler error: {$error})",
+                previous: $e
+            );
         }
     }
 }

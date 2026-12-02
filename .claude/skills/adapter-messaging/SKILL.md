@@ -29,7 +29,7 @@ MessagingService    lazy wrapper — defers creation until first publish()/consu
 - All connections require explicit `connect()`; `getClient()` throws `ConnectionException` otherwise.
 - Auto-serialization on publish: `string` as-is · `array` → `MessageValidator` + JSON · `object` must implement `JsonSerializable`.
 - Auto-deserialization on consume: valid JSON → array, else string. No toggle.
-- Consumers propagate all callback exceptions; state-cleanup before re-throw (see ERROR HANDLING).
+- Consumers propagate callback exceptions after state-cleanup (see ERROR HANDLING) — except the Database consumer, which records the failure and continues with the next event.
 - Logging = integration-layer concern (Decorator on `ConsumerInterface`/`PublisherInterface`).
 - Graceful shutdown (SIGTERM/SIGINT) auto-enabled on first `consume()`; manual stop via `$consumer->stop()`.
 - Transport extensions (ext-redis, ext-rdkafka, ext-amqp) are `suggest`; only PDO + ext-pcntl always available.
@@ -143,7 +143,7 @@ Behavior on exception or `false` return from callback. Consistent with `jardisad
 | Transport | Cleanup before re-throw |
 |-----------|-------------------------|
 | RabbitMQ | NACK + REQUEUE |
-| Database | increment `attempts`, record `last_error` |
+| Database | increment `attempts`, record `last_error`; **no** re-throw, **no** `stop()` — loop continues with the next event; retried while `attempts < maxAttempts`, then no longer fetched. Only a failure to record the attempt (DB error) ends the loop as `ConsumerException` |
 | InMemory | requeue current + remaining (timestamps preserved); no-op in `peek` mode |
 | Redis / Kafka | none (stream position / consumer group offset handles it) |
 
@@ -184,6 +184,7 @@ new DatabaseTransportOptions(
 
 ### Schema & Dialect
 - Tables: `domain_events` (topic, payload, created_at, processed_at, attempts, last_error) + `domain_event_subscriptions` (event_id, consumer_group, processed_at, attempts, last_error).
+- Schema files: `resources/sql/mysql.sql` (MySQL/MariaDB), `resources/sql/pgsql.sql` (PostgreSQL), `resources/sql/sqlite.sql` (SQLite) — same columns and indexes; `resources/sql/<driver>.sql` is the convention a project's `db:import` reads from `vendor/`.
 - Upserts are treiberunabhängig dedupliziert (MySQL/PostgreSQL/SQLite).
 
 ### Point-to-Point vs Fan-Out
