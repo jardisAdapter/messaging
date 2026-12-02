@@ -174,7 +174,23 @@ $consumer->consume('InvoiceCreated', $handler, ['group' => 'email-service']);
 $consumer->consume('InvoiceCreated', $handler, ['group' => 'pdf-service']);
 ```
 
-Schema: `src/Schema/domain_events.sql`
+**Failure semantics (behaviour change).** Earlier versions stopped the consume loop when a handler returned `false` and re-threw a handler exception, so one broken event halted the whole worker. Now a handler failure concerns only its own event, in Point-to-Point and Fan-Out mode alike:
+
+- the handler returns `false` or throws → `attempts` + 1 and `last_error` is recorded (`Handler returned false` or the exception message) on the event row (Point-to-Point) or on the group's subscription row (Fan-Out);
+- the loop does **not** stop and the exception is **not** re-thrown — the next event of the batch is processed;
+- the failed event is fetched again on a later poll while `attempts < maxAttempts`; afterwards it stays unprocessed (`processed_at IS NULL`, `last_error` set) and is no longer fetched.
+
+Only a database error ends the loop with a `ConsumerException`: when the failed attempt itself cannot be recorded (the message names the database error and the handler error — continuing would retry the event without counting it), or when polling or marking an event as processed fails.
+
+Schema — create the tables in your application database:
+
+| Database | File |
+|----------|------|
+| MySQL / MariaDB | `resources/sql/mysql.sql` |
+| PostgreSQL | `resources/sql/pgsql.sql` |
+| SQLite | `resources/sql/sqlite.sql` |
+
+The files follow the Jardis package convention `resources/sql/<driver>.sql` (driver = PDO driver family), so a project's `bin/console db:import` picks them up from `vendor/jardisadapter/messaging/`. All files define the same tables, columns and indexes. The PostgreSQL file is covered by an integration test against a real PostgreSQL (`tests/Integration/Consumer/DatabasePostgresConsumerTest.php`), the SQLite file by `tests/Unit/DatabaseSchemaFilesTest.php`.
 
 ### InMemory (Testing)
 
@@ -258,7 +274,7 @@ All exceptions extend `MessageException`:
 
 **Publisher fallback** only triggers on `MessageException` — other exceptions propagate immediately.
 
-**Consumer state-cleanup** is performed before re-throwing: NACK in RabbitMQ, attempt tracking in Database, requeue in InMemory.
+**Consumer state-cleanup** is performed before re-throwing: NACK in RabbitMQ, requeue in InMemory. The Database transport records the failed attempt and continues with the next event instead of re-throwing (see [Database (PDO)](#database-pdo)).
 
 ---
 
