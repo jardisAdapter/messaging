@@ -1,17 +1,16 @@
--- Database transport schema for jardisadapter/messaging — PostgreSQL
+-- Database transport schema for jardisadapter/messaging — SQLite
 -- Create these tables in your application database to use the database transport.
--- MySQL variant: domain_events.sql (same columns and indexes).
+-- MySQL variant: mysql.sql, PostgreSQL variant: pgsql.sql (same columns and indexes).
 --
--- Index names carry the table name: in PostgreSQL index names share one namespace
--- per schema with tables and other indexes.
+-- Index names carry the table name: in SQLite index names share one namespace per database.
 
 CREATE TABLE IF NOT EXISTS domain_events (
-    id BIGSERIAL PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     topic VARCHAR(255) NOT NULL,
     payload TEXT NOT NULL,
-    created_at TIMESTAMP(6) NOT NULL,
-    processed_at TIMESTAMP(6) NULL DEFAULT NULL,
-    attempts SMALLINT NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    created_at TEXT NOT NULL,
+    processed_at TEXT NULL DEFAULT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
     last_error TEXT NULL DEFAULT NULL
 );
 
@@ -26,11 +25,11 @@ CREATE INDEX IF NOT EXISTS idx_domain_events_topic ON domain_events (topic, proc
 -- INSERT ... ON CONFLICT (event_id, consumer_group) upsert.
 
 CREATE TABLE IF NOT EXISTS domain_event_subscriptions (
-    id BIGSERIAL PRIMARY KEY,
-    event_id BIGINT NOT NULL CHECK (event_id >= 0),
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id INTEGER NOT NULL CHECK (event_id >= 0),
     consumer_group VARCHAR(255) NOT NULL,
-    processed_at TIMESTAMP(6) NULL DEFAULT NULL,
-    attempts SMALLINT NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    processed_at TEXT NULL DEFAULT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
     last_error TEXT NULL DEFAULT NULL
 );
 

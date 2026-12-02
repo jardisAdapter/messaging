@@ -21,7 +21,7 @@ use PHPUnit\Framework\TestCase;
  */
 class DatabasePostgresConsumerTest extends TestCase
 {
-    private const SCHEMA_FILE = __DIR__ . '/../../../src/Schema/domain_events.postgres.sql';
+    private const SCHEMA_FILE = __DIR__ . '/../../../resources/sql/pgsql.sql';
 
     private DatabaseConnection $connection;
     private PDO $pdo;

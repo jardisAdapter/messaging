@@ -186,10 +186,11 @@ Schema — create the tables in your application database:
 
 | Database | File |
 |----------|------|
-| MySQL / MariaDB | `src/Schema/domain_events.sql` |
-| PostgreSQL | `src/Schema/domain_events.postgres.sql` |
+| MySQL / MariaDB | `resources/sql/mysql.sql` |
+| PostgreSQL | `resources/sql/pgsql.sql` |
+| SQLite | `resources/sql/sqlite.sql` |
 
-Both files define the same tables, columns and indexes. The PostgreSQL file is covered by an integration test against a real PostgreSQL (`tests/Integration/Consumer/DatabasePostgresConsumerTest.php`).
+The files follow the Jardis package convention `resources/sql/<driver>.sql` (driver = PDO driver family), so a project's `bin/console db:import` picks them up from `vendor/jardisadapter/messaging/`. All files define the same tables, columns and indexes. The PostgreSQL file is covered by an integration test against a real PostgreSQL (`tests/Integration/Consumer/DatabasePostgresConsumerTest.php`), the SQLite file by `tests/Unit/DatabaseSchemaFilesTest.php`.
 
 ### InMemory (Testing)
 

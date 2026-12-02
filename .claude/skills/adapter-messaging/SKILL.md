@@ -184,7 +184,7 @@ new DatabaseTransportOptions(
 
 ### Schema & Dialect
 - Tables: `domain_events` (topic, payload, created_at, processed_at, attempts, last_error) + `domain_event_subscriptions` (event_id, consumer_group, processed_at, attempts, last_error).
-- Schema files: `src/Schema/domain_events.sql` (MySQL/MariaDB), `src/Schema/domain_events.postgres.sql` (PostgreSQL, same columns and indexes).
+- Schema files: `resources/sql/mysql.sql` (MySQL/MariaDB), `resources/sql/pgsql.sql` (PostgreSQL), `resources/sql/sqlite.sql` (SQLite) — same columns and indexes; `resources/sql/<driver>.sql` is the convention a project's `db:import` reads from `vendor/`.
 - Upserts are treiberunabhängig dedupliziert (MySQL/PostgreSQL/SQLite).
 
 ### Point-to-Point vs Fan-Out
