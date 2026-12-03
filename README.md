@@ -148,7 +148,9 @@ $consumer->consume('order.created', $handler);
 
 ### Database (PDO)
 
-No external broker required — uses the application's existing database. Supports MySQL, PostgreSQL, and SQLite.
+No external broker required — uses the application's existing database. Supports MySQL (incl. MariaDB), PostgreSQL, and SQLite. The consumer determines the SQL dialect from the PDO driver on its first `consume()`; an unknown driver (any other) throws a `ConnectionException` there, never in the constructor (behaviour change: formerly an unknown driver ran point-to-point unchecked and used the PostgreSQL/SQLite upsert in fan-out mode). The publisher does the same on its first `publish()` (behaviour change: formerly it inserted on any driver); the `ConnectionException` is a `MessageException`, so a `MessagePublisher` tries its next layer.
+
+**Waking (PostgreSQL: LISTEN/NOTIFY).** On PostgreSQL the publisher stores the event and notifies the consumers of its topic with `pg_notify` in one statement; a consumer with nothing to do waits on its topic's channel (`LISTEN` before the first fetch, `UNLISTEN` when `consume()` ends) and is woken at once — `pollingIntervalMs` stays the upper bound, so an event stored without a notification (another writer, a raw INSERT) is still found by polling. The channel is `jm_` + md5 of table and topic, never the raw topic. MySQL/MariaDB and SQLite poll every `pollingIntervalMs` as before. Notifications reach a session only outside a transaction: with a transaction of the caller open on the consumer's PDO, the consumer polls. **PgBouncer in transaction mode breaks `LISTEN`** (the listening server session is handed to other clients) — the consumer then falls back to the polling bound at best; use session pooling or a direct connection.
 
 ```php
 use JardisAdapter\Messaging\Config\DatabaseTransportOptions;
@@ -180,7 +182,63 @@ $consumer->consume('InvoiceCreated', $handler, ['group' => 'pdf-service']);
 - the loop does **not** stop and the exception is **not** re-thrown — the next event of the batch is processed;
 - the failed event is fetched again on a later poll while `attempts < maxAttempts`; afterwards it stays unprocessed (`processed_at IS NULL`, `last_error` set) and is no longer fetched.
 
-Only a database error ends the loop with a `ConsumerException`: when the failed attempt itself cannot be recorded (the message names the database error and the handler error — continuing would retry the event without counting it), or when polling or marking an event as processed fails.
+Only a database error ends the loop with a `ConsumerException`: when the failed attempt itself cannot be recorded (the message names the database error and the handler error — continuing would retry the event without counting it), or when polling or marking an event as processed fails. With `handlerInTransaction: true`, a PDO without `PDO::ERRMODE_EXCEPTION` is rejected with a `ConsumerException` as well.
+
+**Several workers — `handlerInTransaction`.** On PostgreSQL and MySQL/MariaDB several consumer processes may poll the same topic (and group): per group exactly one worker processes an event. The option `DatabaseTransportOptions::$handlerInTransaction` chooses how:
+
+| `handlerInTransaction` | How an event is processed (PostgreSQL, MySQL/MariaDB) |
+|---|---|
+| `false` (default) | Under a **session lock** — `pg_try_advisory_lock` / `GET_LOCK(name, 0)`, not waiting; a locked event is skipped. The consumer opens **no transaction**; the handler may run its own. The outcome is booked in autocommit, then the lock is released. |
+| `true` | In a **worker transaction**: the event row (fan-out: the group's subscription row) is locked with `FOR UPDATE SKIP LOCKED`, the handler runs in a savepoint, its writes and the outcome are committed together. Requires `PDO::ERRMODE_EXCEPTION`. |
+
+With the option, MariaDB ≥ 10.6 or MySQL ≥ 8.0.1 is required — older versions do not know `SKIP LOCKED`. On SQLite the option is ignored: SQLite allows one writer at a time, so run one worker — no lock, no transaction. No schema change is needed for either way.
+
+**Open transaction** — what the consumer does with transactions on the PDO it was given:
+
+- *Without the option:* the handler may call `beginTransaction()` … `commit()` itself. A transaction it **leaves open** is rolled back (its writes are gone) and counted as a failed attempt (`last_error`: `Handler left its transaction open; rolled back`); the next event runs.
+- *With the option:* the handler already runs inside the worker transaction; its own `beginTransaction()` would fail on PDO — use savepoints, or a transaction helper that takes a savepoint when a transaction is open. A failed handler is rolled back to its savepoint before the attempt is counted.
+- *A transaction opened by the caller before `consume()`* is never committed or rolled back by the consumer; the outcome is booked inside it (see the limits below).
+- *Publisher inside an open transaction:* `publish()` writes the event in the caller's transaction (Transactional Outbox). Event **and** notification become visible only with the `COMMIT` — PostgreSQL sends the notification at commit; after a `ROLLBACK` there is neither event nor notification:
+
+```php
+use JardisAdapter\Messaging\Publisher\DatabasePublisher;
+
+$pdo = new PDO('pgsql:host=localhost;dbname=app', 'user', 'pass');
+$publisher = new DatabasePublisher($connFactory->fromPdo($pdo), new DatabaseTransportOptions());
+
+$pdo->beginTransaction();
+$pdo->prepare('INSERT INTO orders (id) VALUES (:id)')->execute(['id' => 42]);
+$publisher->publish('OrderCreated', '{"orderId": 42}');  // not visible, no notification yet
+$pdo->commit();                                          // event stored, consumers woken
+```
+
+```php
+use JardisAdapter\Messaging\Consumer\DatabaseConsumer;
+
+// Default (handlerInTransaction: false): the handler owns its transaction — plain PDO
+$pdo = new PDO('pgsql:host=localhost;dbname=app', 'user', 'pass');
+$consumer = new DatabaseConsumer($connFactory->fromPdo($pdo), new DatabaseTransportOptions());
+
+// DatabaseConsumer passes the raw payload; only the MessageConsumer facade decodes JSON
+$consumer->consume('OrderCreated', function (string $message, array $metadata) use ($pdo): bool {
+    $order = json_decode($message, true, 512, JSON_THROW_ON_ERROR);
+    $pdo->beginTransaction();
+    $pdo->prepare('INSERT INTO invoices (order_id) VALUES (:id)')->execute(['id' => $order['orderId']]);
+    $pdo->commit();
+    return true;
+});
+```
+
+**Keep handlers idempotent (without the option).** The handler's commit and the booking of the outcome are two statements. If the worker dies between them, the event is still pending and runs again — at-least-once. `handlerInTransaction: true` closes this gap (handler writes and outcome commit together).
+
+**Limits of the session lock (without the option)** — the lock belongs to the database session:
+
+- **PgBouncer in transaction mode** (or any pooler that hands one server session to several clients) breaks it — the lock may stay on a session another client gets. Use session pooling or a direct connection.
+- **Persistent connections** (`PDO::ATTR_PERSISTENT`): a lock not released by a crashed request stays with the reused connection. Do not use them for consumers.
+- **Keepalive:** a dead client whose TCP connection is not torn down holds its lock until the server notices (TCP keepalive / `wait_timeout`); a killed process releases it at once.
+- **Caller transaction** open before `consume()`: the booking is invisible to other sessions until it ends, so the lock is kept until the session ends (not released after the event). Under `REPEATABLE READ` the re-read sees the state from the start of that transaction. End such a transaction before consuming.
+
+With the option the worker transaction stays open while the handler runs; for a handler that may hang outside the database (e.g. a remote call), set `idle_in_transaction_session_timeout` (PostgreSQL) on the consumer's connection.
 
 Schema — create the tables in your application database:
 
@@ -268,7 +326,7 @@ All exceptions extend `MessageException`:
 
 | Exception | When |
 |-----------|------|
-| `ConnectionException` | Connection fails, `getClient()` called without `connect()`, a lazy `fromDbConnection()` provider throws |
+| `ConnectionException` | Connection fails, `getClient()` called without `connect()`, a lazy `fromDbConnection()` provider throws, `DatabaseConsumer::consume()` or `DatabasePublisher::publish()` on an unsupported PDO driver |
 | `PublishException` | Publishing fails, serialization error, validation failure |
 | `ConsumerException` | Consumer initialization or polling fails |
 
