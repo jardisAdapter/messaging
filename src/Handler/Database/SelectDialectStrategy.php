@@ -4,42 +4,111 @@ declare(strict_types=1);
 
 namespace JardisAdapter\Messaging\Handler\Database;
 
+use Closure;
+use JardisAdapter\Messaging\Config\DatabaseTransportOptions;
+use JardisAdapter\Messaging\Connection\DatabaseConnectionInterface;
 use JardisAdapter\Messaging\Data\DatabaseDialect;
 use JardisAdapter\Messaging\Data\DialectCapabilities;
 
 /**
- * Selects the dialect-specific building blocks — the one branch over the dialect.
+ * Selects the dialect-specific building blocks — the one branch over the dialect and the
+ * `handlerInTransaction` option.
  *
- * - MySQL/MariaDB: INSERT ... ON DUPLICATE KEY UPDATE
- * - PostgreSQL/SQLite: INSERT ... ON CONFLICT ... DO UPDATE
+ * - Upserts: MySQL/MariaDB `INSERT ... ON DUPLICATE KEY UPDATE`,
+ *   PostgreSQL/SQLite `INSERT ... ON CONFLICT ... DO UPDATE`
+ * - claim/isolate: with the option on PostgreSQL/MySQL the worker transaction (ClaimEvent,
+ *   IsolateHandler); otherwise, and always on SQLite, pass-through and identity
  */
 final class SelectDialectStrategy
 {
-    public function __invoke(DatabaseDialect $dialect, string $subscriptionTable): DialectCapabilities
-    {
-        $insert = "INSERT INTO {$subscriptionTable} (event_id, consumer_group, processed_at, attempts, last_error) ";
+    public function __construct(
+        private readonly DatabaseConnectionInterface $connection,
+        private readonly DatabaseTransportOptions $options,
+    ) {
+    }
 
-        return match ($dialect) {
-            DatabaseDialect::Mysql => new DialectCapabilities(
-                subscriptionUpsertSql: $insert
-                    . "VALUES (:event_id, :group, :processed_at, :attempts, :error) "
-                    . "ON DUPLICATE KEY UPDATE processed_at = VALUES(processed_at), "
-                    . "attempts = VALUES(attempts), last_error = VALUES(last_error)",
-                attemptUpsertSql: $insert
-                    . "VALUES (:event_id, :group, NULL, 1, :error) "
-                    . "ON DUPLICATE KEY UPDATE attempts = attempts + 1, last_error = VALUES(last_error)",
+    public function __invoke(DatabaseDialect $dialect): DialectCapabilities
+    {
+        $table = $this->options->subscriptionTable;
+        $insert = "INSERT INTO {$table} (event_id, consumer_group, processed_at, attempts, last_error) ";
+
+        $duplicateKeyUpsert = $insert
+            . "VALUES (:event_id, :group, :processed_at, :attempts, :error) "
+            . "ON DUPLICATE KEY UPDATE processed_at = VALUES(processed_at), "
+            . "attempts = VALUES(attempts), last_error = VALUES(last_error)";
+        $duplicateKeyAttempt = $insert
+            . "VALUES (:event_id, :group, NULL, 1, :error) "
+            . "ON DUPLICATE KEY UPDATE attempts = attempts + 1, last_error = VALUES(last_error)";
+        $conflictUpsert = $insert
+            . "VALUES (:event_id, :group, :processed_at, :attempts, :error) "
+            . "ON CONFLICT(event_id, consumer_group) DO UPDATE SET "
+            . "processed_at = excluded.processed_at, attempts = excluded.attempts, "
+            . "last_error = excluded.last_error";
+        $conflictAttempt = $insert
+            . "VALUES (:event_id, :group, NULL, 1, :error) "
+            . "ON CONFLICT(event_id, consumer_group) DO UPDATE SET "
+            . "attempts = {$table}.attempts + 1, last_error = excluded.last_error";
+        $pending = "(event_id, consumer_group, processed_at, attempts, last_error) "
+            . "VALUES (:event_id, :group, NULL, 0, NULL)";
+
+        $inTransaction = $this->options->handlerInTransaction;
+        $passThrough = static function (int $eventId, ?string $group, Closure $process): bool {
+            $process();
+            return true;
+        };
+        $identity = static fn (Closure $handler): ?string => $handler();
+
+        return match (true) {
+            $dialect === DatabaseDialect::Mysql && $inTransaction => new DialectCapabilities(
+                $duplicateKeyUpsert,
+                $duplicateKeyAttempt,
+                $this->claimInTransaction("INSERT IGNORE INTO {$table} {$pending}"),
+                $this->isolateInSavepoint(),
             ),
-            DatabaseDialect::Pgsql, DatabaseDialect::Sqlite => new DialectCapabilities(
-                subscriptionUpsertSql: $insert
-                    . "VALUES (:event_id, :group, :processed_at, :attempts, :error) "
-                    . "ON CONFLICT(event_id, consumer_group) DO UPDATE SET "
-                    . "processed_at = excluded.processed_at, attempts = excluded.attempts, "
-                    . "last_error = excluded.last_error",
-                attemptUpsertSql: $insert
-                    . "VALUES (:event_id, :group, NULL, 1, :error) "
-                    . "ON CONFLICT(event_id, consumer_group) DO UPDATE SET "
-                    . "attempts = {$subscriptionTable}.attempts + 1, last_error = excluded.last_error",
+            $dialect === DatabaseDialect::Pgsql && $inTransaction => new DialectCapabilities(
+                $conflictUpsert,
+                $conflictAttempt,
+                $this->claimInTransaction(
+                    "INSERT INTO {$table} {$pending} ON CONFLICT(event_id, consumer_group) DO NOTHING"
+                ),
+                $this->isolateInSavepoint(),
+            ),
+            $dialect === DatabaseDialect::Mysql => new DialectCapabilities(
+                $duplicateKeyUpsert,
+                $duplicateKeyAttempt,
+                $passThrough,
+                $identity,
+            ),
+            $dialect === DatabaseDialect::Pgsql, $dialect === DatabaseDialect::Sqlite => new DialectCapabilities(
+                $conflictUpsert,
+                $conflictAttempt,
+                $passThrough,
+                $identity,
             ),
         };
+    }
+
+    /**
+     * @return Closure(int, ?string, Closure(): void): bool
+     */
+    private function claimInTransaction(string $ensureSubscriptionSql): Closure
+    {
+        return (new ClaimEvent(
+            $this->connection,
+            (new LockEvent($this->connection, $this->options))->__invoke(...),
+            (new LockGroupEvent($this->connection, $this->options))->__invoke(...),
+            (new EnsureSubscription($this->connection, $ensureSubscriptionSql))->__invoke(...),
+        ))->__invoke(...);
+    }
+
+    /**
+     * @return Closure(Closure(): ?string): ?string
+     */
+    private function isolateInSavepoint(): Closure
+    {
+        return (new IsolateHandler(
+            $this->connection,
+            (new Savepoint($this->connection))->__invoke(...),
+        ))->__invoke(...);
     }
 }

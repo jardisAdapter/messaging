@@ -3,10 +3,15 @@
 declare(strict_types=1);
 
 /**
- * Consumer worker process for DatabaseConcurrentConsumersTest.
+ * Consumer worker process for DatabaseConcurrentConsumersTest, DatabaseLockingWorkersTest, DatabaseCrashRecoveryTest.
  *
  * Usage: php consume-worker.php '<json config>'
  *   config keys: dsn, user, password, table, subscriptionTable, logTable, topic, worker, group (string|null)
+ *   optional switches (absent = false, the behaviour of DatabaseConcurrentConsumersTest):
+ *     handlerInTransaction  — DatabaseTransportOptions::$handlerInTransaction
+ *     deleteAfterProcessing — DatabaseTransportOptions::$deleteAfterProcessing
+ *     holdInHandler         — after the protocol row, write "IN_HANDLER <event id>\n" to stdout and sleep
+ *                             60 s inside the handler (the test kills the process there)
  *
  * Protocol:
  *   - connects, then writes "READY\n" to stdout — the test publishes events only after that
@@ -35,8 +40,11 @@ try {
     $consumer = new DatabaseConsumer($connection, new DatabaseTransportOptions(
         table: $config['table'],
         subscriptionTable: $config['subscriptionTable'],
+        deleteAfterProcessing: (bool) ($config['deleteAfterProcessing'] ?? false),
         pollingIntervalMs: 10,
+        handlerInTransaction: (bool) ($config['handlerInTransaction'] ?? false),
     ));
+    $holdInHandler = (bool) ($config['holdInHandler'] ?? false);
 
     pcntl_async_signals(true);
     pcntl_signal(SIGTERM, static function () use ($consumer): void {
@@ -51,8 +59,13 @@ try {
 
     $consumer->consume(
         (string) $config['topic'],
-        static function (string|array $message, array $metadata) use ($log, $worker): bool {
+        static function (string|array $message, array $metadata) use ($log, $worker, $holdInHandler): bool {
             $log->execute(['event_id' => $metadata['id'], 'worker' => $worker]);
+            if ($holdInHandler) {
+                fwrite(STDOUT, "IN_HANDLER {$metadata['id']}\n");
+                fflush(STDOUT);
+                sleep(60);
+            }
             usleep(random_int(2000, 5000));
             return true;
         },
