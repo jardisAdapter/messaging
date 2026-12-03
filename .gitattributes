@@ -42,3 +42,4 @@ phpcs.xml export-ignore
 phpstan.neon export-ignore
 phpunit.xml export-ignore
 .env export-ignore
+/.claude/digests export-ignore
