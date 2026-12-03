@@ -291,7 +291,7 @@ All extend `MessageException`.
 |-----------|---------|
 | `PublishException` | publishing failed (Database transport: wraps `PDOException`) |
 | `ConsumerException` | consuming failed (Database transport: wraps `PDOException`) |
-| `ConnectionException` | connection issue, incl. `getClient()` before `connect()` and a failing lazy `fromDbConnection()` provider (reaches `publish()`/`consume()` as is) |
+| `ConnectionException` | connection issue, incl. `getClient()` before `connect()`, a failing lazy `fromDbConnection()` provider (reaches `publish()`/`consume()` as is), and a PDO driver other than mysql/pgsql/sqlite on the first Database `consume()` |
 | `MessageException` | base class |
 
 ## LAYER

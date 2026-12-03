@@ -4,11 +4,23 @@ declare(strict_types=1);
 
 namespace JardisAdapter\Messaging\Consumer;
 
-use DateTimeImmutable;
+use Closure;
 use JardisAdapter\Messaging\Config\DatabaseTransportOptions;
 use JardisAdapter\Messaging\Connection\DatabaseConnectionInterface;
+use JardisAdapter\Messaging\Data\DatabaseDialect;
+use JardisAdapter\Messaging\Data\DialectCapabilities;
+use JardisAdapter\Messaging\Handler\Database\DetectDialect;
+use JardisAdapter\Messaging\Handler\Database\FetchEvents;
+use JardisAdapter\Messaging\Handler\Database\FetchGroupEvents;
+use JardisAdapter\Messaging\Handler\Database\IncrementEventAttempts;
+use JardisAdapter\Messaging\Handler\Database\IncrementGroupAttempts;
+use JardisAdapter\Messaging\Handler\Database\MarkEventProcessed;
+use JardisAdapter\Messaging\Handler\Database\MarkGroupEventProcessed;
+use JardisAdapter\Messaging\Handler\Database\SelectDialectStrategy;
+use JardisAdapter\Messaging\Handler\Database\UpsertSubscription;
 use JardisSupport\Contract\Connection\ConnectionInterface;
 use JardisSupport\Contract\Messaging\ConsumerInterface;
+use JardisSupport\Contract\Messaging\Exception\ConnectionException;
 use JardisSupport\Contract\Messaging\Exception\ConsumerException;
 use PDO;
 use PDOException;
@@ -28,6 +40,10 @@ use PDOException;
  * failed attempt for that event only — `attempts` + 1, `last_error` recorded, the loop
  * continues with the next event. Events with `attempts >= maxAttempts` are no longer fetched.
  *
+ * Orchestrator: the SQL lives in the closures under Handler/Database. The SQL dialect is
+ * determined once, on the first consume() — an unsupported PDO driver throws a
+ * ConnectionException there, never in the constructor.
+ *
  * Usage:
  * ```php
  * // Point-to-Point (one consumer)
@@ -41,10 +57,39 @@ class DatabaseConsumer implements ConsumerInterface
 {
     private bool $running = false;
 
+    private ?DialectCapabilities $capabilities = null;
+
+    /** @var Closure(PDO): DatabaseDialect */
+    private readonly Closure $detectDialect;
+    /** @var Closure(DatabaseDialect, string): DialectCapabilities */
+    private readonly Closure $selectDialectStrategy;
+    /** @var Closure(string): array<int, array<string, mixed>> */
+    private readonly Closure $fetchEvents;
+    /** @var Closure(string, string): array<int, array<string, mixed>> */
+    private readonly Closure $fetchGroupEvents;
+    /** @var Closure(int): void */
+    private readonly Closure $markEventProcessed;
+    /** @var Closure(string, int, string): void */
+    private readonly Closure $markGroupEventProcessed;
+    /** @var Closure(int, string): void */
+    private readonly Closure $incrementEventAttempts;
+    /** @var Closure(string, int, string, string): void */
+    private readonly Closure $incrementGroupAttempts;
+
     public function __construct(
         private readonly DatabaseConnectionInterface $connection,
         private readonly DatabaseTransportOptions $options = new DatabaseTransportOptions(),
     ) {
+        $this->detectDialect = (new DetectDialect())->__invoke(...);
+        $this->selectDialectStrategy = (new SelectDialectStrategy())->__invoke(...);
+        $this->fetchEvents = (new FetchEvents($connection, $options))->__invoke(...);
+        $this->fetchGroupEvents = (new FetchGroupEvents($connection, $options))->__invoke(...);
+        $this->markEventProcessed = (new MarkEventProcessed($connection, $options))->__invoke(...);
+        $this->markGroupEventProcessed = (new MarkGroupEventProcessed(
+            (new UpsertSubscription($connection))->__invoke(...)
+        ))->__invoke(...);
+        $this->incrementEventAttempts = (new IncrementEventAttempts($connection, $options))->__invoke(...);
+        $this->incrementGroupAttempts = (new IncrementGroupAttempts($connection))->__invoke(...);
     }
 
     /**
@@ -54,6 +99,8 @@ class DatabaseConsumer implements ConsumerInterface
      * @param callable $callback Message handler: function(string $message, array $metadata): bool
      * @param array<string, mixed> $options Options:
      *                                       - 'group': Consumer group name for fan-out mode
+     * @throws ConnectionException if the connection fails or its PDO driver is not supported
+     * @throws ConsumerException if a database error ends the loop
      */
     public function consume(string $topic, callable $callback, array $options = []): void
     {
@@ -61,24 +108,28 @@ class DatabaseConsumer implements ConsumerInterface
             $this->connection->connect();
         }
 
+        $capabilities = $this->capabilities ??= ($this->selectDialectStrategy)(
+            ($this->detectDialect)($this->connection->getClient()),
+            $this->options->subscriptionTable,
+        );
+
         $this->running = true;
         $group = isset($options['group']) && is_string($options['group']) ? $options['group'] : null;
 
         while ($this->running) {
             try {
                 $events = $group !== null
-                    ? $this->fetchUnprocessedForGroup($topic, $group)
-                    : $this->fetchUnprocessed($topic);
+                    ? ($this->fetchGroupEvents)($topic, $group)
+                    : ($this->fetchEvents)($topic);
 
                 foreach ($events as $event) {
                     if (!$this->running) {
                         break;
                     }
 
-                    $this->processEvent($event, $callback, $group);
+                    $this->processEvent($event, $callback, $group, $capabilities);
                 }
 
-                // @phpstan-ignore-next-line - $this->running can be changed by stop()
                 if (empty($events) && $this->running) {
                     usleep($this->options->pollingIntervalMs * 1000);
                 }
@@ -108,191 +159,7 @@ class DatabaseConsumer implements ConsumerInterface
     }
 
     // -------------------------------------------------------------------------
-    // Point-to-Point (no consumer group)
-    // -------------------------------------------------------------------------
-
-    /**
-     * Fetch unprocessed events (Point-to-Point mode)
-     *
-     * @return array<int, array<string, mixed>>
-     */
-    private function fetchUnprocessed(string $topic): array
-    {
-        $pdo = $this->connection->getClient();
-        $table = $this->options->table;
-
-        $stmt = $pdo->prepare(
-            "SELECT id, topic, payload, created_at, attempts "
-            . "FROM {$table} "
-            . "WHERE topic = :topic AND processed_at IS NULL AND attempts < :max_attempts "
-            . "ORDER BY id ASC LIMIT :batch_size"
-        );
-
-        $stmt->bindValue('topic', $topic, PDO::PARAM_STR);
-        $stmt->bindValue('max_attempts', $this->options->maxAttempts, PDO::PARAM_INT);
-        $stmt->bindValue('batch_size', $this->options->batchSize, PDO::PARAM_INT);
-        $stmt->execute();
-
-        return $stmt->fetchAll(PDO::FETCH_ASSOC);
-    }
-
-    /**
-     * Mark an event as processed (Point-to-Point: soft or hard delete)
-     */
-    private function markProcessed(int $eventId): void
-    {
-        $pdo = $this->connection->getClient();
-        $table = $this->options->table;
-
-        if ($this->options->deleteAfterProcessing) {
-            $stmt = $pdo->prepare("DELETE FROM {$table} WHERE id = :id");
-        } else {
-            $stmt = $pdo->prepare(
-                "UPDATE {$table} SET processed_at = :processed_at WHERE id = :id"
-            );
-            $stmt->bindValue('processed_at', (new DateTimeImmutable())->format('Y-m-d H:i:s.u'));
-        }
-
-        $stmt->bindValue('id', $eventId, PDO::PARAM_INT);
-        $stmt->execute();
-    }
-
-    /**
-     * Increment attempt counter (Point-to-Point)
-     */
-    private function incrementAttempts(int $eventId, string $error): void
-    {
-        $pdo = $this->connection->getClient();
-        $table = $this->options->table;
-
-        $stmt = $pdo->prepare(
-            "UPDATE {$table} SET attempts = attempts + 1, last_error = :error WHERE id = :id"
-        );
-
-        $stmt->bindValue('error', $error);
-        $stmt->bindValue('id', $eventId, PDO::PARAM_INT);
-        $stmt->execute();
-    }
-
-    // -------------------------------------------------------------------------
-    // Fan-Out (consumer group)
-    // -------------------------------------------------------------------------
-
-    /**
-     * Fetch unprocessed events for a specific consumer group (Fan-Out mode)
-     *
-     * Uses LEFT JOIN on subscription table: events without a subscription row
-     * for this group are unprocessed. Events with a subscription that has
-     * processed_at = NULL and attempts < maxAttempts are retryable.
-     *
-     * @return array<int, array<string, mixed>>
-     */
-    private function fetchUnprocessedForGroup(string $topic, string $group): array
-    {
-        $pdo = $this->connection->getClient();
-        $table = $this->options->table;
-        $subTable = $this->options->subscriptionTable;
-
-        $stmt = $pdo->prepare(
-            "SELECT e.id, e.topic, e.payload, e.created_at, COALESCE(s.attempts, 0) AS attempts "
-            . "FROM {$table} e "
-            . "LEFT JOIN {$subTable} s ON e.id = s.event_id AND s.consumer_group = :group "
-            . "WHERE e.topic = :topic "
-            . "AND (s.id IS NULL OR (s.processed_at IS NULL AND s.attempts < :max_attempts)) "
-            . "ORDER BY e.id ASC LIMIT :batch_size"
-        );
-
-        $stmt->bindValue('group', $group, PDO::PARAM_STR);
-        $stmt->bindValue('topic', $topic, PDO::PARAM_STR);
-        $stmt->bindValue('max_attempts', $this->options->maxAttempts, PDO::PARAM_INT);
-        $stmt->bindValue('batch_size', $this->options->batchSize, PDO::PARAM_INT);
-        $stmt->execute();
-
-        return $stmt->fetchAll(PDO::FETCH_ASSOC);
-    }
-
-    /**
-     * Mark an event as processed for a consumer group (Fan-Out)
-     *
-     * Inserts or updates the subscription row with processed_at timestamp.
-     */
-    private function markProcessedForGroup(int $eventId, string $group): void
-    {
-        $now = (new DateTimeImmutable())->format('Y-m-d H:i:s.u');
-        $this->upsertSubscription($eventId, $group, $now, 0, null);
-    }
-
-    /**
-     * Increment attempt counter for a consumer group (Fan-Out)
-     *
-     * Uses atomic SQL increment to avoid race conditions with concurrent consumers.
-     */
-    private function incrementAttemptsForGroup(int $eventId, string $group, string $error): void
-    {
-        $pdo = $this->connection->getClient();
-        $subTable = $this->options->subscriptionTable;
-        $driver = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
-
-        if ($driver === 'mysql') {
-            $sql = "INSERT INTO {$subTable} (event_id, consumer_group, processed_at, attempts, last_error) "
-                . "VALUES (:event_id, :group, NULL, 1, :error) "
-                . "ON DUPLICATE KEY UPDATE attempts = attempts + 1, last_error = VALUES(last_error)";
-        } else {
-            $sql = "INSERT INTO {$subTable} (event_id, consumer_group, processed_at, attempts, last_error) "
-                . "VALUES (:event_id, :group, NULL, 1, :error) "
-                . "ON CONFLICT(event_id, consumer_group) DO UPDATE SET "
-                . "attempts = {$subTable}.attempts + 1, last_error = excluded.last_error";
-        }
-
-        $stmt = $pdo->prepare($sql);
-        $stmt->bindValue('event_id', $eventId, PDO::PARAM_INT);
-        $stmt->bindValue('group', $group);
-        $stmt->bindValue('error', $error);
-        $stmt->execute();
-    }
-
-    /**
-     * Dialect-aware upsert for subscription table
-     *
-     * Detects PDO driver and generates appropriate SQL:
-     * - MySQL: INSERT ... ON DUPLICATE KEY UPDATE
-     * - SQLite/PostgreSQL: INSERT ... ON CONFLICT ... DO UPDATE
-     */
-    private function upsertSubscription(
-        int $eventId,
-        string $group,
-        ?string $processedAt,
-        int $attempts,
-        ?string $error,
-    ): void {
-        $pdo = $this->connection->getClient();
-        $subTable = $this->options->subscriptionTable;
-        $driver = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
-
-        if ($driver === 'mysql') {
-            $sql = "INSERT INTO {$subTable} (event_id, consumer_group, processed_at, attempts, last_error) "
-                . "VALUES (:event_id, :group, :processed_at, :attempts, :error) "
-                . "ON DUPLICATE KEY UPDATE processed_at = VALUES(processed_at), "
-                . "attempts = VALUES(attempts), last_error = VALUES(last_error)";
-        } else {
-            $sql = "INSERT INTO {$subTable} (event_id, consumer_group, processed_at, attempts, last_error) "
-                . "VALUES (:event_id, :group, :processed_at, :attempts, :error) "
-                . "ON CONFLICT(event_id, consumer_group) DO UPDATE SET "
-                . "processed_at = excluded.processed_at, attempts = excluded.attempts, "
-                . "last_error = excluded.last_error";
-        }
-
-        $stmt = $pdo->prepare($sql);
-        $stmt->bindValue('event_id', $eventId, PDO::PARAM_INT);
-        $stmt->bindValue('group', $group);
-        $stmt->bindValue('processed_at', $processedAt);
-        $stmt->bindValue('attempts', $attempts, PDO::PARAM_INT);
-        $stmt->bindValue('error', $error);
-        $stmt->execute();
-    }
-
-    // -------------------------------------------------------------------------
-    // Shared
+    // Event processing (both modes)
     // -------------------------------------------------------------------------
 
     /**
@@ -311,8 +178,12 @@ class DatabaseConsumer implements ConsumerInterface
      * @param string|null $group Consumer group (null = Point-to-Point)
      * @throws ConsumerException If the failed attempt cannot be recorded
      */
-    private function processEvent(array $event, callable $callback, ?string $group): void
-    {
+    private function processEvent(
+        array $event,
+        callable $callback,
+        ?string $group,
+        DialectCapabilities $capabilities,
+    ): void {
         $eventId = (int) $event['id'];
 
         $metadata = [
@@ -330,18 +201,18 @@ class DatabaseConsumer implements ConsumerInterface
         try {
             $result = $callback($event['payload'], $metadata);
         } catch (\Throwable $e) {
-            $this->recordFailedAttempt($eventId, $group, $e->getMessage());
+            $this->recordFailedAttempt($eventId, $group, $e->getMessage(), $capabilities);
             return;
         }
 
         if (!$result) {
-            $this->recordFailedAttempt($eventId, $group, 'Handler returned false');
+            $this->recordFailedAttempt($eventId, $group, 'Handler returned false', $capabilities);
             return;
         }
 
         $group !== null
-            ? $this->markProcessedForGroup($eventId, $group)
-            : $this->markProcessed($eventId);
+            ? ($this->markGroupEventProcessed)($capabilities->subscriptionUpsertSql, $eventId, $group)
+            : ($this->markEventProcessed)($eventId);
     }
 
     /**
@@ -354,12 +225,16 @@ class DatabaseConsumer implements ConsumerInterface
      *
      * @throws ConsumerException
      */
-    private function recordFailedAttempt(int $eventId, ?string $group, string $error): void
-    {
+    private function recordFailedAttempt(
+        int $eventId,
+        ?string $group,
+        string $error,
+        DialectCapabilities $capabilities,
+    ): void {
         try {
             $group !== null
-                ? $this->incrementAttemptsForGroup($eventId, $group, $error)
-                : $this->incrementAttempts($eventId, $error);
+                ? ($this->incrementGroupAttempts)($capabilities->attemptUpsertSql, $eventId, $group, $error)
+                : ($this->incrementEventAttempts)($eventId, $error);
         } catch (PDOException $e) {
             throw new ConsumerException(
                 "Failed to record failed attempt for event {$eventId}: {$e->getMessage()} "

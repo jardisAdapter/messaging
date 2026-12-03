@@ -148,7 +148,7 @@ $consumer->consume('order.created', $handler);
 
 ### Database (PDO)
 
-No external broker required — uses the application's existing database. Supports MySQL, PostgreSQL, and SQLite.
+No external broker required — uses the application's existing database. Supports MySQL (incl. MariaDB), PostgreSQL, and SQLite. The consumer determines the SQL dialect from the PDO driver on its first `consume()`; any other driver throws a `ConnectionException` there (behaviour change: formerly an unknown driver ran point-to-point unchecked and used the PostgreSQL/SQLite upsert in fan-out mode).
 
 ```php
 use JardisAdapter\Messaging\Config\DatabaseTransportOptions;
@@ -268,7 +268,7 @@ All exceptions extend `MessageException`:
 
 | Exception | When |
 |-----------|------|
-| `ConnectionException` | Connection fails, `getClient()` called without `connect()`, a lazy `fromDbConnection()` provider throws |
+| `ConnectionException` | Connection fails, `getClient()` called without `connect()`, a lazy `fromDbConnection()` provider throws, `DatabaseConsumer::consume()` on an unsupported PDO driver |
 | `PublishException` | Publishing fails, serialization error, validation failure |
 | `ConsumerException` | Consumer initialization or polling fails |
 
