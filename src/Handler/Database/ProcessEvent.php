@@ -11,10 +11,11 @@ use JardisSupport\Contract\Messaging\Exception\ConsumerException;
 /**
  * Processes one fetched event — the one flow for every database.
  *
- * `claim` wraps the whole event (worker transaction and row lock, or pass-through), `isolate` wraps only the
- * handler call (savepoint, or identity); both come from DialectCapabilities. Inside: call the handler, then
- * book the outcome — mark processed, or count a failed attempt (`attempts` + 1, `last_error`). A failed
- * handler concerns this event only; the loop goes on. Database errors while marking propagate as PDOException.
+ * `claim` wraps the whole event (worker transaction and row lock, session lock, or pass-through), `isolate`
+ * wraps only the handler call (savepoint, open-transaction guard, or identity); both come from
+ * DialectCapabilities. Inside: call the handler, then book the outcome — mark processed, or count a failed
+ * attempt (`attempts` + 1, `last_error`). A failed handler concerns this event only; the loop goes on.
+ * Database errors while marking propagate as PDOException.
  *
  * Returns whether the handler ran (false: the event was skipped).
  */

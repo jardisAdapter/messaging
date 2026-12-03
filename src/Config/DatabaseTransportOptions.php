@@ -28,6 +28,9 @@ readonly class DatabaseTransportOptions
      *                                   the outcome is committed together with the handler's writes. A failed
      *                                   handler is rolled back to the savepoint before the attempt is counted.
      *                                   The PDO must use PDO::ERRMODE_EXCEPTION. Ignored on SQLite.
+     *                                   false (default): each event is processed under a session lock
+     *                                   (pg_try_advisory_lock / GET_LOCK) without a worker transaction; the
+     *                                   handler may run its own transaction.
      * @throws InvalidArgumentException If table name contains invalid characters
      */
     public function __construct(

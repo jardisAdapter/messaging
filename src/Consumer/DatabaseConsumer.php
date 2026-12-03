@@ -46,8 +46,11 @@ use PDOException;
  * With `handlerInTransaction` (PostgreSQL/MySQL/MariaDB) each event is processed in a worker
  * transaction under a row lock (FOR UPDATE SKIP LOCKED), the handler in a savepoint: per
  * group exactly one worker processes an event, a failed handler is rolled back before the
- * attempt is counted, and a crashed worker holds nothing. Without the option, and on SQLite,
- * events are processed without a transaction.
+ * attempt is counted, and a crashed worker holds nothing. Without the option (default) on
+ * PostgreSQL/MySQL/MariaDB each event is processed under a session lock (pg_try_advisory_lock /
+ * GET_LOCK) and without a worker transaction: per group exactly one worker processes an event,
+ * the handler may use its own transaction, one it leaves open is rolled back and counted as a
+ * failed attempt. On SQLite events are processed without a transaction and without a lock.
  *
  * Orchestrator: the SQL and the event flow live in the closures under Handler/Database. The
  * SQL dialect is determined once, on the first consume() — an unsupported PDO driver throws a

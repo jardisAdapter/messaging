@@ -182,6 +182,47 @@ $consumer->consume('InvoiceCreated', $handler, ['group' => 'pdf-service']);
 
 Only a database error ends the loop with a `ConsumerException`: when the failed attempt itself cannot be recorded (the message names the database error and the handler error — continuing would retry the event without counting it), or when polling or marking an event as processed fails.
 
+**Several workers — `handlerInTransaction`.** On PostgreSQL and MySQL/MariaDB several consumer processes may poll the same topic (and group): per group exactly one worker processes an event. The option `DatabaseTransportOptions::$handlerInTransaction` chooses how:
+
+| `handlerInTransaction` | How an event is processed (PostgreSQL, MySQL/MariaDB) |
+|---|---|
+| `false` (default) | Under a **session lock** — `pg_try_advisory_lock` / `GET_LOCK(name, 0)`, not waiting; a locked event is skipped. The consumer opens **no transaction**; the handler may run its own. The outcome is booked in autocommit, then the lock is released. |
+| `true` | In a **worker transaction**: the event row (fan-out: the group's subscription row) is locked with `FOR UPDATE SKIP LOCKED`, the handler runs in a savepoint, its writes and the outcome are committed together. Requires `PDO::ERRMODE_EXCEPTION`. |
+
+On SQLite the option is ignored: one worker, no lock, no transaction. No schema change is needed for either way.
+
+**Open transaction** — what the consumer does with transactions on the PDO it was given:
+
+- *Without the option:* the handler may call `beginTransaction()` … `commit()` itself. A transaction it **leaves open** is rolled back (its writes are gone) and counted as a failed attempt (`last_error`: `Handler left its transaction open; rolled back`); the next event runs.
+- *With the option:* the handler already runs inside the worker transaction; its own `beginTransaction()` would fail on PDO — use savepoints, or a transaction helper that takes a savepoint when a transaction is open. A failed handler is rolled back to its savepoint before the attempt is counted.
+- *A transaction opened by the caller before `consume()`* is never committed or rolled back by the consumer; the outcome is booked inside it (see the limits below).
+
+```php
+use JardisAdapter\Messaging\Consumer\DatabaseConsumer;
+
+// Default (handlerInTransaction: false): the handler owns its transaction — plain PDO
+$pdo = new PDO('pgsql:host=localhost;dbname=app', 'user', 'pass');
+$consumer = new DatabaseConsumer($connFactory->fromPdo($pdo), new DatabaseTransportOptions());
+
+$consumer->consume('OrderCreated', function (string|array $message, array $metadata) use ($pdo): bool {
+    $pdo->beginTransaction();
+    $pdo->prepare('INSERT INTO invoices (order_id) VALUES (:id)')->execute(['id' => $message['orderId']]);
+    $pdo->commit();
+    return true;
+});
+```
+
+**Keep handlers idempotent (without the option).** The handler's commit and the booking of the outcome are two statements. If the worker dies between them, the event is still pending and runs again — at-least-once. `handlerInTransaction: true` closes this gap (handler writes and outcome commit together).
+
+**Limits of the session lock (without the option)** — the lock belongs to the database session:
+
+- **PgBouncer in transaction mode** (or any pooler that hands one server session to several clients) breaks it — the lock may stay on a session another client gets. Use session pooling or a direct connection.
+- **Persistent connections** (`PDO::ATTR_PERSISTENT`): a lock not released by a crashed request stays with the reused connection. Do not use them for consumers.
+- **Keepalive:** a dead client whose TCP connection is not torn down holds its lock until the server notices (TCP keepalive / `wait_timeout`); a killed process releases it at once.
+- **Caller transaction** open before `consume()`: the booking is invisible to other sessions until it ends, so the lock is kept until the session ends (not released after the event). Under `REPEATABLE READ` the re-read sees the state from the start of that transaction. End such a transaction before consuming.
+
+With the option the worker transaction stays open while the handler runs; for a handler that may hang outside the database (e.g. a remote call), set `idle_in_transaction_session_timeout` (PostgreSQL) on the consumer's connection.
+
 Schema — create the tables in your application database:
 
 | Database | File |

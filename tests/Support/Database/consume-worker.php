@@ -3,13 +3,15 @@
 declare(strict_types=1);
 
 /**
- * Consumer worker process for DatabaseConcurrentConsumersTest, DatabaseLockingWorkersTest, DatabaseCrashRecoveryTest.
+ * Consumer worker process for DatabaseConcurrentConsumersTest, DatabaseLockingWorkersTest, DatabaseCrashRecoveryTest,
+ * DatabaseSessionLockWorkersTest.
  *
  * Usage: php consume-worker.php '<json config>'
  *   config keys: dsn, user, password, table, subscriptionTable, logTable, topic, worker, group (string|null)
  *   optional switches (absent = false, the behaviour of DatabaseConcurrentConsumersTest):
  *     handlerInTransaction  — DatabaseTransportOptions::$handlerInTransaction
  *     deleteAfterProcessing — DatabaseTransportOptions::$deleteAfterProcessing
+ *     handlerOwnTransaction — the handler writes its protocol row inside its own beginTransaction()/commit()
  *     holdInHandler         — after the protocol row, write "IN_HANDLER <event id>\n" to stdout and sleep
  *                             60 s inside the handler (the test kills the process there)
  *
@@ -45,6 +47,7 @@ try {
         handlerInTransaction: (bool) ($config['handlerInTransaction'] ?? false),
     ));
     $holdInHandler = (bool) ($config['holdInHandler'] ?? false);
+    $ownTransaction = (bool) ($config['handlerOwnTransaction'] ?? false);
 
     pcntl_async_signals(true);
     pcntl_signal(SIGTERM, static function () use ($consumer): void {
@@ -59,8 +62,20 @@ try {
 
     $consumer->consume(
         (string) $config['topic'],
-        static function (string|array $message, array $metadata) use ($log, $worker, $holdInHandler): bool {
+        static function (string|array $message, array $metadata) use (
+            $pdo,
+            $log,
+            $worker,
+            $holdInHandler,
+            $ownTransaction
+        ): bool {
+            if ($ownTransaction) {
+                $pdo->beginTransaction();
+            }
             $log->execute(['event_id' => $metadata['id'], 'worker' => $worker]);
+            if ($ownTransaction) {
+                $pdo->commit();
+            }
             if ($holdInHandler) {
                 fwrite(STDOUT, "IN_HANDLER {$metadata['id']}\n");
                 fflush(STDOUT);

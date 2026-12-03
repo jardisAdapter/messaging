@@ -17,7 +17,9 @@ use JardisAdapter\Messaging\Data\DialectCapabilities;
  * - Upserts: MySQL/MariaDB `INSERT ... ON DUPLICATE KEY UPDATE`,
  *   PostgreSQL/SQLite `INSERT ... ON CONFLICT ... DO UPDATE`
  * - claim/isolate: with the option on PostgreSQL/MySQL the worker transaction (ClaimEvent,
- *   IsolateHandler); otherwise, and always on SQLite, pass-through and identity
+ *   IsolateHandler); without it on PostgreSQL/MySQL a session lock and no worker transaction
+ *   (ClaimAdvisoryLock / ClaimNamedLock, GuardHandlerTransaction); always on SQLite pass-through
+ *   and identity
  */
 final class SelectDialectStrategy
 {
@@ -76,10 +78,16 @@ final class SelectDialectStrategy
             $dialect === DatabaseDialect::Mysql => new DialectCapabilities(
                 $duplicateKeyUpsert,
                 $duplicateKeyAttempt,
-                $passThrough,
-                $identity,
+                (new ClaimNamedLock($this->connection, $this->options, ...$this->pendingChecks()))->__invoke(...),
+                $this->guardHandlerTransaction(),
             ),
-            $dialect === DatabaseDialect::Pgsql, $dialect === DatabaseDialect::Sqlite => new DialectCapabilities(
+            $dialect === DatabaseDialect::Pgsql => new DialectCapabilities(
+                $conflictUpsert,
+                $conflictAttempt,
+                (new ClaimAdvisoryLock($this->connection, $this->options, ...$this->pendingChecks()))->__invoke(...),
+                $this->guardHandlerTransaction(),
+            ),
+            $dialect === DatabaseDialect::Sqlite => new DialectCapabilities(
                 $conflictUpsert,
                 $conflictAttempt,
                 $passThrough,
@@ -99,6 +107,25 @@ final class SelectDialectStrategy
             (new LockGroupEvent($this->connection, $this->options))->__invoke(...),
             (new EnsureSubscription($this->connection, $ensureSubscriptionSql))->__invoke(...),
         ))->__invoke(...);
+    }
+
+    /**
+     * @return array{0: Closure(int): bool, 1: Closure(int, string): bool}
+     */
+    private function pendingChecks(): array
+    {
+        return [
+            (new IsEventPending($this->connection, $this->options))->__invoke(...),
+            (new IsGroupEventPending($this->connection, $this->options))->__invoke(...),
+        ];
+    }
+
+    /**
+     * @return Closure(Closure(): ?string): ?string
+     */
+    private function guardHandlerTransaction(): Closure
+    {
+        return (new GuardHandlerTransaction($this->connection))->__invoke(...);
     }
 
     /**
