@@ -148,7 +148,7 @@ $consumer->consume('order.created', $handler);
 
 ### Database (PDO)
 
-No external broker required — uses the application's existing database. Supports MySQL (incl. MariaDB), PostgreSQL, and SQLite. The consumer determines the SQL dialect from the PDO driver on its first `consume()`; any other driver throws a `ConnectionException` there (behaviour change: formerly an unknown driver ran point-to-point unchecked and used the PostgreSQL/SQLite upsert in fan-out mode). The publisher does the same on its first `publish()` (behaviour change: formerly it inserted on any driver); the `ConnectionException` is a `MessageException`, so a `MessagePublisher` tries its next layer.
+No external broker required — uses the application's existing database. Supports MySQL (incl. MariaDB), PostgreSQL, and SQLite. The consumer determines the SQL dialect from the PDO driver on its first `consume()`; an unknown driver (any other) throws a `ConnectionException` there, never in the constructor (behaviour change: formerly an unknown driver ran point-to-point unchecked and used the PostgreSQL/SQLite upsert in fan-out mode). The publisher does the same on its first `publish()` (behaviour change: formerly it inserted on any driver); the `ConnectionException` is a `MessageException`, so a `MessagePublisher` tries its next layer.
 
 **Waking (PostgreSQL: LISTEN/NOTIFY).** On PostgreSQL the publisher stores the event and notifies the consumers of its topic with `pg_notify` in one statement; a consumer with nothing to do waits on its topic's channel (`LISTEN` before the first fetch, `UNLISTEN` when `consume()` ends) and is woken at once — `pollingIntervalMs` stays the upper bound, so an event stored without a notification (another writer, a raw INSERT) is still found by polling. The channel is `jm_` + md5 of table and topic, never the raw topic. MySQL/MariaDB and SQLite poll every `pollingIntervalMs` as before. Notifications reach a session only outside a transaction: with a transaction of the caller open on the consumer's PDO, the consumer polls. **PgBouncer in transaction mode breaks `LISTEN`** (the listening server session is handed to other clients) — the consumer then falls back to the polling bound at best; use session pooling or a direct connection.
 
@@ -191,7 +191,7 @@ Only a database error ends the loop with a `ConsumerException`: when the failed 
 | `false` (default) | Under a **session lock** — `pg_try_advisory_lock` / `GET_LOCK(name, 0)`, not waiting; a locked event is skipped. The consumer opens **no transaction**; the handler may run its own. The outcome is booked in autocommit, then the lock is released. |
 | `true` | In a **worker transaction**: the event row (fan-out: the group's subscription row) is locked with `FOR UPDATE SKIP LOCKED`, the handler runs in a savepoint, its writes and the outcome are committed together. Requires `PDO::ERRMODE_EXCEPTION`. |
 
-On SQLite the option is ignored: one worker, no lock, no transaction. No schema change is needed for either way.
+With the option, MariaDB ≥ 10.6 or MySQL ≥ 8.0.1 is required — older versions do not know `SKIP LOCKED`. On SQLite the option is ignored: SQLite allows one writer at a time, so run one worker — no lock, no transaction. No schema change is needed for either way.
 
 **Open transaction** — what the consumer does with transactions on the PDO it was given:
 
@@ -219,9 +219,11 @@ use JardisAdapter\Messaging\Consumer\DatabaseConsumer;
 $pdo = new PDO('pgsql:host=localhost;dbname=app', 'user', 'pass');
 $consumer = new DatabaseConsumer($connFactory->fromPdo($pdo), new DatabaseTransportOptions());
 
-$consumer->consume('OrderCreated', function (string|array $message, array $metadata) use ($pdo): bool {
+// DatabaseConsumer passes the raw payload; only the MessageConsumer facade decodes JSON
+$consumer->consume('OrderCreated', function (string $message, array $metadata) use ($pdo): bool {
+    $order = json_decode($message, true, 512, JSON_THROW_ON_ERROR);
     $pdo->beginTransaction();
-    $pdo->prepare('INSERT INTO invoices (order_id) VALUES (:id)')->execute(['id' => $message['orderId']]);
+    $pdo->prepare('INSERT INTO invoices (order_id) VALUES (:id)')->execute(['id' => $order['orderId']]);
     $pdo->commit();
     return true;
 });
