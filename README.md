@@ -182,7 +182,7 @@ $consumer->consume('InvoiceCreated', $handler, ['group' => 'pdf-service']);
 - the loop does **not** stop and the exception is **not** re-thrown — the next event of the batch is processed;
 - the failed event is fetched again on a later poll while `attempts < maxAttempts`; afterwards it stays unprocessed (`processed_at IS NULL`, `last_error` set) and is no longer fetched.
 
-Only a database error ends the loop with a `ConsumerException`: when the failed attempt itself cannot be recorded (the message names the database error and the handler error — continuing would retry the event without counting it), or when polling or marking an event as processed fails.
+Only a database error ends the loop with a `ConsumerException`: when the failed attempt itself cannot be recorded (the message names the database error and the handler error — continuing would retry the event without counting it), or when polling or marking an event as processed fails. With `handlerInTransaction: true`, a PDO without `PDO::ERRMODE_EXCEPTION` is rejected with a `ConsumerException` as well.
 
 **Several workers — `handlerInTransaction`.** On PostgreSQL and MySQL/MariaDB several consumer processes may poll the same topic (and group): per group exactly one worker processes an event. The option `DatabaseTransportOptions::$handlerInTransaction` chooses how:
 
@@ -326,7 +326,7 @@ All exceptions extend `MessageException`:
 
 | Exception | When |
 |-----------|------|
-| `ConnectionException` | Connection fails, `getClient()` called without `connect()`, a lazy `fromDbConnection()` provider throws, `DatabaseConsumer::consume()` on an unsupported PDO driver |
+| `ConnectionException` | Connection fails, `getClient()` called without `connect()`, a lazy `fromDbConnection()` provider throws, `DatabaseConsumer::consume()` or `DatabasePublisher::publish()` on an unsupported PDO driver |
 | `PublishException` | Publishing fails, serialization error, validation failure |
 | `ConsumerException` | Consumer initialization or polling fails |
 
