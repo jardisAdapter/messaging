@@ -29,6 +29,10 @@ services:
       - POSTGRES_DB=${POSTGRES_DB:-messaging}
       - POSTGRES_USER=${POSTGRES_USER:-messaging}
       - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-messaging}
+      - MARIADB_HOST=${MARIADB_HOST:-mariadb}
+      - MARIADB_DATABASE=${MARIADB_DATABASE:-messaging}
+      - MARIADB_USER=${MARIADB_USER:-messaging}
+      - MARIADB_PASSWORD=${MARIADB_PASSWORD:-messaging}
     volumes:
       - ../:/app
     ports:
@@ -90,7 +94,7 @@ services:
       start_period: 30s
 
   postgres:
-    image: postgres:${POSTGRES_VERSION:-16-alpine}
+    image: postgres:${POSTGRES_VERSION:-18-alpine}
     networks:
       - messaging-network
     ports:
@@ -104,6 +108,24 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+
+  mariadb:
+    image: mariadb:${MARIADB_VERSION:-11.8}
+    networks:
+      - messaging-network
+    ports:
+      - "${MARIADB_PORT:-3317}:3306"
+    environment:
+      - MARIADB_DATABASE=${MARIADB_DATABASE:-messaging}
+      - MARIADB_USER=${MARIADB_USER:-messaging}
+      - MARIADB_PASSWORD=${MARIADB_PASSWORD:-messaging}
+      - MARIADB_ROOT_PASSWORD=${MARIADB_ROOT_PASSWORD:-messaging}
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
 
 networks:
   messaging-network:
