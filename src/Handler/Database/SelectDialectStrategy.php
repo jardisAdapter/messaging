@@ -20,6 +20,8 @@ use JardisAdapter\Messaging\Data\DialectCapabilities;
  *   IsolateHandler); without it on PostgreSQL/MySQL a session lock and no worker transaction
  *   (ClaimAdvisoryLock / ClaimNamedLock, GuardHandlerTransaction); always on SQLite pass-through
  *   and identity
+ * - wait/notify: PostgreSQL LISTEN/NOTIFY (WaitForNotification, InsertEventAndNotify); MySQL/MariaDB and
+ *   SQLite polling and a plain INSERT (WaitByPolling, InsertEvent) — with and without the option alike
  */
 final class SelectDialectStrategy
 {
@@ -59,6 +61,9 @@ final class SelectDialectStrategy
             return true;
         };
         $identity = static fn (Closure $handler): ?string => $handler();
+        $waitByPolling = (new WaitByPolling($this->options))->__invoke(...);
+        $insertEvent = (new InsertEvent($this->connection, $this->options))->__invoke(...);
+        [$waitForNotification, $insertEventAndNotify] = $this->listenNotify($waitByPolling);
 
         return match (true) {
             $dialect === DatabaseDialect::Mysql && $inTransaction => new DialectCapabilities(
@@ -66,6 +71,8 @@ final class SelectDialectStrategy
                 $duplicateKeyAttempt,
                 $this->claimInTransaction("INSERT IGNORE INTO {$table} {$pending}"),
                 $this->isolateInSavepoint(),
+                $waitByPolling,
+                $insertEvent,
             ),
             $dialect === DatabaseDialect::Pgsql && $inTransaction => new DialectCapabilities(
                 $conflictUpsert,
@@ -74,26 +81,53 @@ final class SelectDialectStrategy
                     "INSERT INTO {$table} {$pending} ON CONFLICT(event_id, consumer_group) DO NOTHING"
                 ),
                 $this->isolateInSavepoint(),
+                $waitForNotification,
+                $insertEventAndNotify,
             ),
             $dialect === DatabaseDialect::Mysql => new DialectCapabilities(
                 $duplicateKeyUpsert,
                 $duplicateKeyAttempt,
                 (new ClaimNamedLock($this->connection, $this->options, ...$this->pendingChecks()))->__invoke(...),
                 $this->guardHandlerTransaction(),
+                $waitByPolling,
+                $insertEvent,
             ),
             $dialect === DatabaseDialect::Pgsql => new DialectCapabilities(
                 $conflictUpsert,
                 $conflictAttempt,
                 (new ClaimAdvisoryLock($this->connection, $this->options, ...$this->pendingChecks()))->__invoke(...),
                 $this->guardHandlerTransaction(),
+                $waitForNotification,
+                $insertEventAndNotify,
             ),
             $dialect === DatabaseDialect::Sqlite => new DialectCapabilities(
                 $conflictUpsert,
                 $conflictAttempt,
                 $passThrough,
                 $identity,
+                $waitByPolling,
+                $insertEvent,
             ),
         };
+    }
+
+    /**
+     * @param Closure(string, Closure(Closure(): void): void): void $waitByPolling
+     * @return array{0: Closure(string, Closure(Closure(): void): void): void, 1: Closure(string, string): bool}
+     */
+    private function listenNotify(Closure $waitByPolling): array
+    {
+        $buildNotifyChannel = (new BuildNotifyChannel($this->options))->__invoke(...);
+
+        return [
+            (new WaitForNotification(
+                $this->connection,
+                $this->options,
+                $buildNotifyChannel,
+                $waitByPolling,
+            ))->__invoke(...),
+            (new InsertEventAndNotify($this->connection, $this->options, $buildNotifyChannel))->__invoke(...),
+        ];
     }
 
     /**

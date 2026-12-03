@@ -148,7 +148,9 @@ $consumer->consume('order.created', $handler);
 
 ### Database (PDO)
 
-No external broker required — uses the application's existing database. Supports MySQL (incl. MariaDB), PostgreSQL, and SQLite. The consumer determines the SQL dialect from the PDO driver on its first `consume()`; any other driver throws a `ConnectionException` there (behaviour change: formerly an unknown driver ran point-to-point unchecked and used the PostgreSQL/SQLite upsert in fan-out mode).
+No external broker required — uses the application's existing database. Supports MySQL (incl. MariaDB), PostgreSQL, and SQLite. The consumer determines the SQL dialect from the PDO driver on its first `consume()`; any other driver throws a `ConnectionException` there (behaviour change: formerly an unknown driver ran point-to-point unchecked and used the PostgreSQL/SQLite upsert in fan-out mode). The publisher does the same on its first `publish()` (behaviour change: formerly it inserted on any driver); the `ConnectionException` is a `MessageException`, so a `MessagePublisher` tries its next layer.
+
+**Waking (PostgreSQL: LISTEN/NOTIFY).** On PostgreSQL the publisher stores the event and notifies the consumers of its topic with `pg_notify` in one statement; a consumer with nothing to do waits on its topic's channel (`LISTEN` before the first fetch, `UNLISTEN` when `consume()` ends) and is woken at once — `pollingIntervalMs` stays the upper bound, so an event stored without a notification (another writer, a raw INSERT) is still found by polling. The channel is `jm_` + md5 of table and topic, never the raw topic. MySQL/MariaDB and SQLite poll every `pollingIntervalMs` as before. Notifications reach a session only outside a transaction: with a transaction of the caller open on the consumer's PDO, the consumer polls. **PgBouncer in transaction mode breaks `LISTEN`** (the listening server session is handed to other clients) — the consumer then falls back to the polling bound at best; use session pooling or a direct connection.
 
 ```php
 use JardisAdapter\Messaging\Config\DatabaseTransportOptions;
@@ -196,6 +198,19 @@ On SQLite the option is ignored: one worker, no lock, no transaction. No schema 
 - *Without the option:* the handler may call `beginTransaction()` … `commit()` itself. A transaction it **leaves open** is rolled back (its writes are gone) and counted as a failed attempt (`last_error`: `Handler left its transaction open; rolled back`); the next event runs.
 - *With the option:* the handler already runs inside the worker transaction; its own `beginTransaction()` would fail on PDO — use savepoints, or a transaction helper that takes a savepoint when a transaction is open. A failed handler is rolled back to its savepoint before the attempt is counted.
 - *A transaction opened by the caller before `consume()`* is never committed or rolled back by the consumer; the outcome is booked inside it (see the limits below).
+- *Publisher inside an open transaction:* `publish()` writes the event in the caller's transaction (Transactional Outbox). Event **and** notification become visible only with the `COMMIT` — PostgreSQL sends the notification at commit; after a `ROLLBACK` there is neither event nor notification:
+
+```php
+use JardisAdapter\Messaging\Publisher\DatabasePublisher;
+
+$pdo = new PDO('pgsql:host=localhost;dbname=app', 'user', 'pass');
+$publisher = new DatabasePublisher($connFactory->fromPdo($pdo), new DatabaseTransportOptions());
+
+$pdo->beginTransaction();
+$pdo->prepare('INSERT INTO orders (id) VALUES (:id)')->execute(['id' => 42]);
+$publisher->publish('OrderCreated', '{"orderId": 42}');  // not visible, no notification yet
+$pdo->commit();                                          // event stored, consumers woken
+```
 
 ```php
 use JardisAdapter\Messaging\Consumer\DatabaseConsumer;

@@ -55,7 +55,10 @@ use PDOException;
  * Orchestrator: the SQL and the event flow live in the closures under Handler/Database. The
  * SQL dialect is determined once, on the first consume() — an unsupported PDO driver throws a
  * ConnectionException there, never in the constructor. When no handler ran in a round
- * (nothing fetched, or every fetched event skipped), the loop waits `pollingIntervalMs`.
+ * (nothing fetched, or every fetched event skipped), the loop waits between two rounds — on PostgreSQL
+ * until a notification of the topic (LISTEN/NOTIFY, see DatabasePublisher), at most `pollingIntervalMs`;
+ * on MySQL/MariaDB and SQLite `pollingIntervalMs`. With and without `handlerInTransaction` the wait sits
+ * at the same place; with a transaction of the caller open on the PDO, PostgreSQL also polls.
  *
  * Usage:
  * ```php
@@ -125,6 +128,29 @@ class DatabaseConsumer implements ConsumerInterface
         $this->running = true;
         $group = isset($options['group']) && is_string($options['group']) ? $options['group'] : null;
 
+        try {
+            ($capabilities->wait)(
+                $topic,
+                function (Closure $wait) use ($topic, $callback, $group, $capabilities): void {
+                    $this->loop($topic, $callback, $group, $capabilities, $wait);
+                }
+            );
+        } catch (PDOException $e) {
+            throw new ConsumerException("Failed to consume from database: {$e->getMessage()}", previous: $e);
+        }
+    }
+
+    /**
+     * @param Closure(): void $wait Wait step between two rounds
+     * @throws ConsumerException if a database error ends the loop
+     */
+    private function loop(
+        string $topic,
+        callable $callback,
+        ?string $group,
+        DialectCapabilities $capabilities,
+        Closure $wait,
+    ): void {
         while ($this->running) {
             try {
                 $events = $group !== null
@@ -143,7 +169,7 @@ class DatabaseConsumer implements ConsumerInterface
                 }
 
                 if (!$handled && $this->running) {
-                    usleep($this->options->pollingIntervalMs * 1000);
+                    $wait();
                 }
             } catch (PDOException $e) {
                 // @phpstan-ignore-next-line - $this->running can be changed externally
