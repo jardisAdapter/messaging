@@ -22,6 +22,15 @@ readonly class DatabaseTransportOptions
      * @param int $pollingIntervalMs Milliseconds to wait when no messages are available
      * @param int $batchSize Maximum number of messages to fetch per poll cycle
      * @param int $maxAttempts Maximum processing attempts before skipping a message
+     * @param bool $handlerInTransaction PostgreSQL/MySQL/MariaDB consumer: each event is processed in a worker
+     *                                   transaction — the event row (fan-out: the group's subscription row) is
+     *                                   locked with FOR UPDATE SKIP LOCKED, the handler runs in a savepoint and
+     *                                   the outcome is committed together with the handler's writes. A failed
+     *                                   handler is rolled back to the savepoint before the attempt is counted.
+     *                                   The PDO must use PDO::ERRMODE_EXCEPTION. Ignored on SQLite.
+     *                                   false (default): each event is processed under a session lock
+     *                                   (pg_try_advisory_lock / GET_LOCK) without a worker transaction; the
+     *                                   handler may run its own transaction.
      * @throws InvalidArgumentException If table name contains invalid characters
      */
     public function __construct(
@@ -31,6 +40,7 @@ readonly class DatabaseTransportOptions
         public int $pollingIntervalMs = 1000,
         public int $batchSize = 10,
         public int $maxAttempts = 3,
+        public bool $handlerInTransaction = false,
     ) {
         if (!preg_match('/^[a-zA-Z_][a-zA-Z0-9_]*$/', $table)) {
             throw new InvalidArgumentException(

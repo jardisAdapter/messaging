@@ -148,7 +148,7 @@ Behavior on exception or `false` return from callback. Consistent with `jardisad
 | Redis / Kafka | none (stream position / consumer group offset handles it) |
 
 ## DATABASE TRANSPORT (no broker)
-PDO-based, supports MySQL / PostgreSQL / SQLite via dialect-aware SQL.
+PDO-based, supports MySQL (incl. MariaDB) / PostgreSQL / SQLite via dialect-aware SQL. The dialect is detected once from the PDO driver, on the first `publish()` / `consume()`; an unknown driver throws `ConnectionException` there (never in the constructor) — a `MessagePublisher` then tries its next layer.
 
 ```php
 $dbConn = $connFactory->database('mysql:host=localhost;dbname=app', 'user', 'pass');
@@ -179,13 +179,33 @@ new DatabaseTransportOptions(
     pollingIntervalMs: 1000,
     batchSize: 10,
     maxAttempts: 3,
+    handlerInTransaction: false,    // true = worker transaction per event (see below)
 );
 ```
+
+### Several workers — `handlerInTransaction` (PostgreSQL, MySQL/MariaDB)
+Per group exactly one worker processes an event; the option chooses how.
+
+| `handlerInTransaction` | Per event |
+|---|---|
+| `false` (default) | Session lock, not waiting: `pg_try_advisory_lock` (PostgreSQL) / `GET_LOCK(name, 0)` (MySQL/MariaDB); locked → skip. No worker transaction — the handler may run its own; one it leaves open is rolled back and counted as a failed attempt. Outcome booked in autocommit, then the lock is released. |
+| `true` | Worker transaction: event row (fan-out: the group's subscription row) locked with `FOR UPDATE SKIP LOCKED`, handler in a savepoint; handler writes and outcome commit together. Failed handler → `ROLLBACK TO SAVEPOINT` first, then `attempts` + 1 / `last_error`. Requires `PDO::ERRMODE_EXCEPTION` (`ConnectionFactory::database()` sets it); the handler's own `beginTransaction()` fails — use savepoints. Needs MariaDB ≥ 10.6 / MySQL ≥ 8.0.1 (`SKIP LOCKED`). |
+
+- **Option off = at-least-once:** the handler's commit and the booking are two statements; a worker dying between them runs the event again — keep handlers idempotent. `true` closes the gap.
+- **Session lock = database session:** `PgBouncer` in transaction mode breaks it (use session pooling or a direct connection); persistent connections keep a crashed request's lock; a dead client holds it until TCP keepalive / `wait_timeout`.
+- **Caller transaction** open before `consume()`: never committed or rolled back by the consumer; the outcome is booked inside it. Option off: the session lock is then held until the session ends, and under `REPEATABLE READ` the re-read sees the state from that transaction's start. End it before consuming.
+- **Option on:** the worker transaction stays open while the handler runs — for handlers that may hang outside the database set `idle_in_transaction_session_timeout` (PostgreSQL).
+- **SQLite:** one writer at a time — the option has no effect; no lock, no transaction, run one worker.
+
+### Waking — LISTEN/NOTIFY (PostgreSQL only)
+- Publisher: INSERT + `pg_notify` in one statement (CTE). Event and notification become visible with the `COMMIT`; after a `ROLLBACK` neither exists.
+- Consumer: `LISTEN` before the first fetch, `UNLISTEN` when `consume()` ends; an idle consumer wakes on the first notification of its topic. Channel = `jm_` + md5 of table and topic, never the raw topic.
+- `pollingIntervalMs` stays the upper bound (an event stored without notification is still found). A caller transaction open on the consumer's PDO → polling. MySQL/MariaDB and SQLite: polling only.
 
 ### Schema & Dialect
 - Tables: `domain_events` (topic, payload, created_at, processed_at, attempts, last_error) + `domain_event_subscriptions` (event_id, consumer_group, processed_at, attempts, last_error).
 - Schema files: `resources/sql/mysql.sql` (MySQL/MariaDB), `resources/sql/pgsql.sql` (PostgreSQL), `resources/sql/sqlite.sql` (SQLite) — same columns and indexes; `resources/sql/<driver>.sql` is the convention a project's `db:import` reads from `vendor/`.
-- Upserts are treiberunabhängig dedupliziert (MySQL/PostgreSQL/SQLite).
+- Fan-out upserts deduplicate per driver: MySQL/MariaDB `INSERT ... ON DUPLICATE KEY UPDATE`, PostgreSQL/SQLite `INSERT ... ON CONFLICT ... DO UPDATE`.
 
 ### Point-to-Point vs Fan-Out
 | Mode | Trigger | Tracking |
@@ -291,7 +311,7 @@ All extend `MessageException`.
 |-----------|---------|
 | `PublishException` | publishing failed (Database transport: wraps `PDOException`) |
 | `ConsumerException` | consuming failed (Database transport: wraps `PDOException`) |
-| `ConnectionException` | connection issue, incl. `getClient()` before `connect()` and a failing lazy `fromDbConnection()` provider (reaches `publish()`/`consume()` as is) |
+| `ConnectionException` | connection issue, incl. `getClient()` before `connect()`, a failing lazy `fromDbConnection()` provider (reaches `publish()`/`consume()` as is), and a PDO driver other than mysql/pgsql/sqlite on the first Database `consume()` |
 | `MessageException` | base class |
 
 ## LAYER
