@@ -1,0 +1,18 @@
+# Digest — postgres-faehigkeiten (2026-12)
+- **Zeitraum:** 2026-12-03 (ein Tag, Auftrag bis Abnahme) · **Ergebnis:** messaging und cache nutzen auf PostgreSQL dessen Fähigkeiten (keine Doppelverarbeitung je Gruppe, Wecken per `LISTEN/NOTIFY`, `UPSERT`, `UNLOGGED`-Cache-Tabelle, Savepoint in offener Transaktion) und bleiben auf MySQL/MariaDB/SQLite und ohne Jardis nutzbar; das App-Template fährt Queue und Cache auf Postgres ohne Redis.
+- **Entscheide:**
+  - `jardis-welt-und-verfassung#Entscheide` — Pakete bleiben ohne Jardis nutzbar; Dialekt einmal aus der Verbindung, eigenes SQL statt dbquery (Rolf 2026-12-03)
+  - `laufzeit-konfiguration-und-deployables#Entscheide` — Worker-Transaktion je Event über `handlerInTransaction`, Kernel 2.10 schaltet fest ein; at-least-once ohne Option hingenommen (Rolf 2026-12-03)
+  - `laufzeit-konfiguration-und-deployables#Stand` — Postgres ohne Redis im Template
+  - `ci-qa-und-package-fallen#Entscheide` / `#Fallen` — Cache-Befehle inkl. Lesen im Savepoint; `25P02` nach Fehler in offener Transaktion; NUL-Byte unter `pdo_pgsql`
+  - `release-fleet-und-routinen#Entscheide` / `#Fallen` — Template-Lock beim Paket-Patch gezielt mitheben
+- **Kennzahlen:** 6 Etappen · 4 Durchläufe der Headless-Schleife plus 3 Halte zur Abnahme bzw. Rückfrage · Token/USD nicht erhoben · 1 Tag
+- **Letzter Git-Hash:** af9fe6b (messaging v1.3.0; `git show af9fe6b` trägt das Detail)
+- **Etappen ohne eigenen Ordner:**
+  - E1 messaging v1.3.0 = af9fe6b (PR #27, #28)
+  - E2 cache v1.2.0 = 96c63ea (PR #18, #19)
+  - E3 kernel v2.10.0 = c845789 (PR #63, #64; Hinweis Verhaltensänderung develop e584ce1, PR #65)
+  - E4 jardis-app-template v1.57.0 = 765c26a (PR #211, #212)
+  - E5 cache v1.2.1 = 9ec3d49 (PR #20, #21)
+  - E6 jardis-app-template v1.57.1 = 77e2851 (PR #213, #214); Wissen claude 8b3a80ec
+- **Übergeben:** Fehler-Haken B.4, `BYTEA` für den Cache, `Cache::cleanExpired()` → Folgevorhaben Postgres-Cluster in `devops/jardis-ops` (Rolf 2026-12-03 19:36 / 20:18).
